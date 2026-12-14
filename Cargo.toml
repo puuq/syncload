@@ -1,0 +1,23 @@
+[package]
+name = "syncload"
+version = "0.1.0"
+edition = "2024"
+default-run = "syncload"
+license = "MIT"
+description = "A desktop app for scheduling and publishing videos across platforms"
+
+[dependencies]
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+base64 = "0.22"
+chrono = "0.4"
+getrandom = "0.3"
+keyring = { version = "4.2", features = ["v1"] }
+reqwest = { version = "0.13", features = ["blocking", "form", "json", "query"] }
+sha2 = "0.10"
+tiny_http = "0.12"
+webbrowser = "1"
