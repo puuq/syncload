@@ -1,17 +1,20 @@
 mod destinations;
 mod draft;
+mod help;
+mod meta;
 mod platform;
 mod publish;
 mod theme;
 mod tiktok;
+mod tiktok_direct;
 mod welcome;
 mod youtube;
 
 use std::path::PathBuf;
 
-use eframe::egui::{self, Frame, Margin, RichText, Stroke};
+use eframe::egui::{self, Align, Frame, RichText};
 use rfd::FileDialog;
-use theme::{BORDER, CANVAS, ERROR, INPUT, MUTED};
+use theme::{CANVAS, ERROR};
 
 use draft::Draft;
 
@@ -21,8 +24,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SyncLoad")
-            .with_inner_size([1040.0, 630.0])
-            .with_min_inner_size([740.0, 550.0])
+            .with_inner_size([1040.0, 700.0])
+            .with_min_inner_size([440.0, 420.0])
             .with_drag_and_drop(true),
         ..Default::default()
     };
@@ -42,6 +45,8 @@ enum Screen {
 
 struct SyncLoad {
     destinations: destinations::Destinations,
+    help_open: bool,
+    settings_open: bool,
     screen: Screen,
     draft: Draft,
     video_error: Option<&'static str>,
@@ -57,6 +62,8 @@ impl SyncLoad {
         match draft::storage_path().and_then(|path| Ok((draft::load(&path)?, path))) {
             Ok((saved, draft_path)) => Self {
                 destinations: destinations::Destinations::new(context),
+                help_open: false,
+                settings_open: false,
                 screen: Screen::Welcome,
                 draft: saved.clone().unwrap_or_default(),
                 video_error: None,
@@ -66,6 +73,8 @@ impl SyncLoad {
             },
             Err(error) => Self {
                 destinations: destinations::Destinations::new(context),
+                help_open: false,
+                settings_open: false,
                 screen: Screen::Welcome,
                 draft: Draft::default(),
                 video_error: None,
@@ -116,108 +125,163 @@ impl SyncLoad {
         }
     }
 
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        let enabled = !self.destinations.busy();
+        let is_draft = matches!(self.screen, Screen::Draft);
+        let inline_back = ui.available_width() >= 392.0;
+        ui.add_space(12.0);
+        egui::Sides::new()
+            .height(38.0)
+            .show(ui, welcome::brand, |ui| {
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Settings"))
+                    .clicked()
+                {
+                    self.settings_open = true;
+                }
+                if ui.button("Help").clicked() {
+                    self.help_open = true;
+                }
+                if is_draft
+                    && inline_back
+                    && ui
+                        .add_enabled(enabled, egui::Button::new("Back to home"))
+                        .clicked()
+                {
+                    self.screen = Screen::Welcome;
+                }
+            });
+        if is_draft
+            && !inline_back
+            && ui
+                .add_enabled(enabled, egui::Button::new("Back to home"))
+                .clicked()
+        {
+            self.screen = Screen::Welcome;
+        }
+        ui.add_space(6.0);
+        ui.separator();
+    }
+
     fn video_card(&mut self, ui: &mut egui::Ui) {
-        theme::card(16).show(ui, |ui| {
-            ui.set_min_size(egui::vec2(ui.available_width(), 268.0));
+        theme::card(18).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(theme::heading("Video file", 17.0));
-            ui.add_space(12.0);
-
-            Frame::new()
-                .fill(INPUT)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(12)
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(15.0);
-                        theme::upload_mark(ui, 44.0);
-                        ui.add_space(12.0);
-                        if let Some(path) = &self.draft.video {
-                            let filename = path.file_name().unwrap_or(path.as_os_str());
-                            ui.add(egui::Label::new(filename.to_string_lossy()).truncate())
-                                .on_hover_text(path.display().to_string());
-                        } else {
-                            ui.label("No video selected");
-                        }
-                        ui.add_space(15.0);
-                    });
-                });
-
-            ui.add_space(14.0);
-            let button_label = if self.draft.video.is_some() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                theme::upload_mark(ui, 36.0);
+                if let Some(path) = &self.draft.video {
+                    let filename = path.file_name().unwrap_or(path.as_os_str());
+                    ui.add(egui::Label::new(filename.to_string_lossy()).truncate())
+                        .on_hover_text(path.display().to_string());
+                } else {
+                    ui.weak("No video selected");
+                }
+            });
+            ui.add_space(4.0);
+            let label = if self.draft.video.is_some() {
                 "Change video…"
             } else {
                 "Choose video…"
             };
             if ui
-                .add_enabled(
-                    !self.destinations.busy(),
-                    egui::Button::new(button_label).min_size(egui::vec2(116.0, 36.0)),
-                )
+                .add_enabled(!self.destinations.busy(), egui::Button::new(label))
                 .clicked()
             {
                 self.choose_video();
             }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("MP4, MOV, M4V, WebM, MKV, AVI")
-                    .color(MUTED)
-                    .size(12.0),
-            );
             if let Some(error) = self.video_error {
-                ui.label(RichText::new(error).color(ERROR));
+                ui.colored_label(ERROR, error);
             }
         });
     }
 
     fn publish_card(&mut self, ui: &mut egui::Ui) {
-        theme::card(16).show(ui, |ui| {
-            ui.set_min_size(egui::vec2(ui.available_width(), 268.0));
+        theme::card(18).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(theme::heading("Publish video", 17.0));
-            ui.add_space(10.0);
+            ui.add_space(4.0);
             self.destinations.publish_controls(ui, &mut self.draft);
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
-
-            let dirty = self
-                .saved
-                .as_ref()
-                .map_or_else(|| !self.draft.is_empty(), |saved| saved != &self.draft);
-
-            let status = if self.saved.as_ref() == Some(&self.draft) {
-                "Saved on this device"
-            } else if dirty {
-                "Unsaved changes"
-            } else {
-                "Drafts stay on this device"
-            };
-            let (_, save_clicked) = egui::Sides::new().height(36.0).show(
-                ui,
-                |ui| {
-                    if self.error.is_none() {
-                        ui.label(RichText::new(status).size(12.0).color(MUTED));
-                    }
-                },
-                |ui| {
-                    ui.add_enabled(
-                        dirty && self.draft_path.is_some(),
-                        egui::Button::new("Save draft").min_size(egui::vec2(92.0, 32.0)),
-                    )
-                    .clicked()
-                },
-            );
-            if save_clicked {
-                self.save();
-                ui.ctx().request_repaint();
-            }
-
-            if let Some(error) = &self.error {
-                ui.add_space(8.0);
-                ui.label(RichText::new(error).color(ERROR));
-            }
         });
+    }
+
+    fn draft_editor(&mut self, ui: &mut egui::Ui) {
+        let dirty = self
+            .saved
+            .as_ref()
+            .map_or_else(|| !self.draft.is_empty(), |saved| saved != &self.draft);
+        let status = if dirty {
+            "Unsaved changes"
+        } else if self.saved.is_some() {
+            "Saved on this device"
+        } else {
+            ""
+        };
+        let ((), save_clicked) = egui::Sides::new().height(46.0).show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.label(theme::heading("Video draft", 29.0));
+                    if self.error.is_none() && !status.is_empty() {
+                        ui.weak(status);
+                    }
+                });
+            },
+            |ui| {
+                ui.add_enabled(
+                    dirty && self.draft_path.is_some(),
+                    egui::Button::new("Save draft"),
+                )
+                .clicked()
+            },
+        );
+        if save_clicked {
+            self.save();
+            ui.ctx().request_repaint();
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ERROR, error);
+        }
+        ui.add_space(12.0);
+
+        let sources = |app: &mut Self, ui: &mut egui::Ui| {
+            app.video_card(ui);
+            ui.add_space(12.0);
+            app.destinations.cards(ui, app.draft.video.is_some());
+        };
+        if ui.available_width() >= 770.0 {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            ui.columns(2, |columns| {
+                columns[0].with_layout(egui::Layout::top_down(Align::LEFT), |ui| sources(self, ui));
+                columns[1].with_layout(egui::Layout::top_down(Align::LEFT), |ui| {
+                    self.publish_card(ui)
+                });
+            });
+        } else {
+            sources(self, ui);
+            ui.add_space(12.0);
+            self.publish_card(ui);
+        }
+    }
+
+    fn settings(&self, ctx: &egui::Context) -> bool {
+        let response = theme::dialog(ctx, "app-settings", "Settings", 460.0, |ui| {
+            theme::dialog_body(ui, |ui| {
+                ui.label(theme::heading("Local draft storage", 16.0));
+                if let Some(folder) = self.draft_path.as_deref().and_then(std::path::Path::parent) {
+                    let folder = folder.to_string_lossy();
+                    ui.add(egui::Label::new(RichText::new(folder.as_ref()).monospace()).wrap());
+                    if ui.button("Copy folder path").clicked() {
+                        ctx.copy_text(folder.into_owned());
+                    }
+                } else {
+                    ui.weak("The draft folder is unavailable.");
+                }
+            });
+            theme::dialog_actions(ui, |ui| ui.button("Done").clicked())
+        });
+        response.inner || response.should_close()
     }
 
     fn save(&mut self) {
@@ -236,67 +300,62 @@ impl SyncLoad {
 impl eframe::App for SyncLoad {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.destinations.poll();
-        if self.destinations.busy() || self.destinations.reviewing() {
+        if self.destinations.busy()
+            || self.destinations.modal_open()
+            || self.help_open
+            || self.settings_open
+        {
             ui.input_mut(|input| input.raw.dropped_files.clear());
         } else {
             self.handle_drop(ui);
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(CANVAS))
-            .show(ui, |ui| match self.screen {
-                Screen::Welcome => {
-                    match welcome::show(
-                        ui,
-                        !self.draft.is_empty(),
-                        self.draft.video.is_some(),
-                        !self.destinations.busy(),
-                        self.video_error.or(self.error.as_deref()),
-                        |ui| self.destinations.cards(ui, false),
-                    ) {
-                        Some(welcome::Action::Browse) => self.choose_video(),
-                        Some(welcome::Action::Resume) => self.screen = Screen::Draft,
-                        None => return,
-                    }
-                    ui.ctx().request_repaint();
-                }
-                Screen::Draft => {
-                    theme::backdrop(ui, false);
-                    Frame::new()
-                        .inner_margin(Margin::symmetric(34, 22))
+            .show(ui, |ui| {
+                theme::backdrop(ui, matches!(self.screen, Screen::Welcome));
+                let rect = ui.available_rect_before_wrap();
+                let padding = if rect.width() < 620.0 { 16.0 } else { 26.0 };
+                let gutter = ((rect.width() - 1120.0) * 0.5)
+                    .max(padding)
+                    .min(rect.width() * 0.25);
+                let content = rect.shrink2(egui::vec2(gutter, 0.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
+                    self.toolbar(ui);
+
+                    let screen_id = match self.screen {
+                        Screen::Welcome => "home",
+                        Screen::Draft => "draft",
+                    };
+                    egui::ScrollArea::vertical()
+                        .id_salt(screen_id)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let (_, back) = egui::Sides::new().height(40.0).show(
+                            ui.add_space(16.0);
+                            match self.screen {
+                                Screen::Welcome => {
+                                    let action = welcome::show(
                                         ui,
-                                        welcome::brand,
-                                        |ui| {
-                                            ui.add_enabled(
-                                                !self.destinations.busy(),
-                                                egui::Button::new("Back to home"),
-                                            )
-                                            .clicked()
-                                        },
+                                        !self.draft.is_empty(),
+                                        !self.destinations.busy(),
+                                        self.video_error.or(self.error.as_deref()),
+                                        |ui| self.destinations.cards(ui, false),
                                     );
-                                    if back {
-                                        self.screen = Screen::Welcome;
+                                    match action {
+                                        Some(welcome::Action::Browse) => self.choose_video(),
+                                        Some(welcome::Action::Resume) => {
+                                            self.screen = Screen::Draft
+                                        }
+                                        None => {}
+                                    }
+                                    if action.is_some() {
                                         ui.ctx().request_repaint();
                                     }
-                                    ui.add_space(8.0);
-                                    ui.separator();
-                                    ui.add_space(16.0);
-                                    ui.label(theme::heading("Video draft", 34.0));
-                                    ui.add_space(10.0);
-                                    self.destinations.cards(ui, self.draft.video.is_some());
-                                    ui.add_space(12.0);
-                                    ui.spacing_mut().item_spacing.x = 16.0;
-                                    ui.columns(2, |columns| {
-                                        self.video_card(&mut columns[0]);
-                                        self.publish_card(&mut columns[1]);
-                                    });
-                                });
+                                }
+                                Screen::Draft => self.draft_editor(ui),
+                            }
+                            ui.add_space(20.0);
                         });
-                }
+                });
             });
         if self.destinations.dialog(
             ui.ctx(),
@@ -305,6 +364,15 @@ impl eframe::App for SyncLoad {
         ) || self.destinations.review(ui.ctx())
         {
             self.save();
+        }
+        self.destinations.show_connection_setup(ui.ctx());
+        if self.settings_open && self.settings(ui.ctx()) {
+            self.settings_open = false;
+            ui.ctx().request_repaint();
+        }
+        if self.help_open && help::show(ui.ctx()) {
+            self.help_open = false;
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -338,6 +406,8 @@ mod tests {
         fs::write(&video, [])?;
         let mut app = SyncLoad {
             destinations: destinations::Destinations::new(&egui::Context::default()),
+            help_open: false,
+            settings_open: false,
             screen: Screen::Welcome,
             draft: Draft::default(),
             video_error: None,

@@ -2,11 +2,14 @@
 #[allow(dead_code)]
 #[path = "../platform.rs"]
 mod platform;
+#[path = "../tiktok_direct.rs"]
+mod tiktok_direct;
 
 use std::env;
 use std::io::Read;
 use std::sync::Arc;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -16,15 +19,18 @@ use sha2::{Digest, Sha256};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use platform::{BROKER_ADDRESS, Result, TIKTOK_CALLBACK};
+use tiktok_direct::{Creator, DirectRequest, POST_HEADER, StatusRequest};
 
 const STORE: &str = "com.quupstudios.syncload.tiktok-connector";
 const TOKENS: &str = "https://open.tiktokapis.com/v2/oauth/token/";
+const PUBLISH_API: &str = "https://open.tiktokapis.com/v2/post/publish/";
 const CHUNK_SIZE: u64 = 16 * 1024 * 1024;
 
 struct Connector {
     http: Client,
     client_key: String,
     client_secret: String,
+    direct_post: bool,
     session_lock: std::sync::Mutex<()>,
 }
 
@@ -36,6 +42,12 @@ struct Token {
     refresh_expires_in: i64,
     open_id: String,
     scope: String,
+}
+
+impl Token {
+    fn has_scope(&self, name: &str) -> bool {
+        self.scope.split(',').any(|scope| scope.trim() == name)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +75,7 @@ fn run() -> Result<()> {
         http: platform::client()?,
         client_key: env::var("TIKTOK_CLIENT_KEY").map_err(|_| "Set TIKTOK_CLIENT_KEY.")?,
         client_secret: env::var("TIKTOK_CLIENT_SECRET").map_err(|_| "Set TIKTOK_CLIENT_SECRET.")?,
+        direct_post: matches!(env::var("TIKTOK_DIRECT_POST").as_deref(), Ok("1")),
         session_lock: Default::default(),
     });
     let server = Server::http(BROKER_ADDRESS).map_err(|error| error.to_string())?;
@@ -105,7 +118,9 @@ impl Connector {
             return Err("Use the SyncLoad desktop app to access the connector.".into());
         }
         match (request.method(), request.url()) {
-            (&Method::Get, "/config") => Ok(json!({"client_key": self.client_key})),
+            (&Method::Get, "/config") => Ok(json!({
+                "client_key": self.client_key, "direct_post": self.direct_post
+            })),
             (&Method::Post, "/connect")
                 if header(request, "Content-Type") == Some("application/json") =>
             {
@@ -136,7 +151,24 @@ impl Connector {
                 platform::forget(STORE, &key)?;
                 Ok(json!({}))
             }
-            (&Method::Post, "/inbox") => self.inbox(request),
+            (&Method::Post, "/inbox") => self.upload(request, false),
+            (&Method::Post, "/direct/creator") if self.direct_post => {
+                let token = self.access(&session_key(request)?, "video.publish")?;
+                serde_json::to_value(self.creator(&token)?).map_err(|error| error.to_string())
+            }
+            (&Method::Post, "/direct") if self.direct_post => self.upload(request, true),
+            (&Method::Post, "/direct/status") if self.direct_post => {
+                let token = self.access(&session_key(request)?, "video.publish")?;
+                let post: StatusRequest = serde_json::from_reader(request.as_reader().take(1024))
+                    .map_err(|_| "Invalid TikTok status request.")?;
+                self.tiktok(
+                    self.http
+                        .post(format!("{PUBLISH_API}status/fetch/"))
+                        .bearer_auth(token)
+                        .json(&post)
+                        .timeout(std::time::Duration::from_secs(30)),
+                )
+            }
             _ => Err("Unknown TikTok connector request.".into()),
         }
     }
@@ -160,12 +192,10 @@ impl Connector {
             ("code_verifier", auth.verifier.as_str()),
             ("redirect_uri", auth.redirect.as_str()),
         ])?;
-        if !token
-            .scope
-            .split(',')
-            .any(|scope| scope.trim() == "video.upload")
+        if !(token.has_scope("video.upload")
+            || self.direct_post && token.has_scope("video.publish"))
         {
-            return Err("TikTok did not grant video.upload. Check the app’s approved scopes and connect again.".into());
+            return Err("TikTok did not grant a posting permission. Check the approved scopes and reconnect.".into());
         }
         let profile = self.tiktok(
             self.http
@@ -205,7 +235,7 @@ impl Connector {
         )
     }
 
-    fn access(&self, key: &str) -> Result<String> {
+    fn access(&self, key: &str, scope: &str) -> Result<String> {
         let _lock = self
             .session_lock
             .lock()
@@ -213,35 +243,53 @@ impl Connector {
         let saved: Session = platform::credential(STORE, key)?
             .ok_or("This TikTok session was removed. Reconnect the account.")?;
         let now = Utc::now().timestamp();
+        let mut session = saved;
         if now
-            < saved
+            >= session
                 .issued_at
-                .saturating_add(saved.token.expires_in)
+                .saturating_add(session.token.expires_in)
                 .saturating_sub(300)
         {
-            return Ok(saved.token.access_token);
-        }
-        if now
-            >= saved
-                .issued_at
-                .saturating_add(saved.token.refresh_expires_in)
-        {
-            return Err("TikTok sign-in expired. Reconnect the account.".into());
-        }
-        let token = self.exchange(&[
-            ("grant_type", "refresh_token"),
-            ("refresh_token", &saved.token.refresh_token),
-        ])?;
-        let access = token.access_token.clone();
-        platform::save_credential(
-            STORE,
-            key,
-            &Session {
+            if now
+                >= session
+                    .issued_at
+                    .saturating_add(session.token.refresh_expires_in)
+            {
+                return Err("TikTok sign-in expired. Reconnect the account.".into());
+            }
+            let token = self.exchange(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", &session.token.refresh_token),
+            ])?;
+            if token.open_id != session.token.open_id {
+                return Err(
+                    "The refreshed TikTok account did not match. Reconnect the account.".into(),
+                );
+            }
+            session = Session {
                 token,
                 issued_at: now,
-            },
+            };
+            platform::save_credential(STORE, key, &session)?;
+        }
+        if !session.token.has_scope(scope) {
+            return Err(format!(
+                "This connection lacks TikTok's {scope} permission. Reconnect it."
+            ));
+        }
+        Ok(session.token.access_token)
+    }
+
+    fn creator(&self, token: &str) -> Result<Creator> {
+        let data = self.tiktok(
+            self.http
+                .post(format!("{PUBLISH_API}creator_info/query/"))
+                .bearer_auth(token)
+                .header("Content-Type", "application/json")
+                .timeout(std::time::Duration::from_secs(30)),
         )?;
-        Ok(access)
+        serde_json::from_value(data)
+            .map_err(|_| "TikTok returned incomplete creator settings.".into())
     }
 
     fn tiktok(&self, request: reqwest::blocking::RequestBuilder) -> Result<Value> {
@@ -257,7 +305,7 @@ impl Connector {
         Ok(result["data"].clone())
     }
 
-    fn inbox(&self, request: &mut Request) -> Result<Value> {
+    fn upload(&self, request: &mut Request, direct: bool) -> Result<Value> {
         let key = session_key(request)?;
         let size = request
             .body_length()
@@ -266,19 +314,42 @@ impl Connector {
             .ok_or("TikTok requires a video with a known size up to 4 GiB.")?;
         let mime = header(request, "Content-Type")
             .filter(|mime| matches!(*mime, "video/mp4" | "video/quicktime" | "video/webm"))
-            .ok_or("TikTok inbox uploads support MP4, MOV, and WebM.")?
+            .ok_or("TikTok uploads support MP4, MOV, and WebM.")?
             .to_owned();
-        let access = self.access(&key)?;
+        let scope = if direct {
+            "video.publish"
+        } else {
+            "video.upload"
+        };
+        let access = self.access(&key, scope)?;
         let chunk = size.min(CHUNK_SIZE);
         let chunks = size / chunk;
+        let mut payload = json!({"source_info": {
+            "source": "FILE_UPLOAD", "video_size": size,
+            "chunk_size": chunk, "total_chunk_count": chunks
+        }});
+        let route = if direct {
+            let encoded = header(request, POST_HEADER)
+                .filter(|value| value.len() <= 32 * 1024)
+                .ok_or("Missing TikTok post settings.")?;
+            let bytes = URL_SAFE_NO_PAD
+                .decode(encoded)
+                .map_err(|_| "Invalid TikTok post settings.")?;
+            let post: DirectRequest =
+                serde_json::from_slice(&bytes).map_err(|_| "Invalid TikTok post settings.")?;
+            post.validate(&self.creator(&access)?)?;
+            payload["post_info"] = serde_json::to_value(post.post_info)
+                .map_err(|_| "Invalid TikTok post settings.")?;
+            "video/init/"
+        } else {
+            "inbox/video/init/"
+        };
         let upload = self.tiktok(
             self.http
-                .post("https://open.tiktokapis.com/v2/post/publish/inbox/video/init/")
+                .post(format!("{PUBLISH_API}{route}"))
                 .bearer_auth(&access)
-                .json(&json!({"source_info": {
-                    "source": "FILE_UPLOAD", "video_size": size,
-                    "chunk_size": chunk, "total_chunk_count": chunks
-                }})),
+                .json(&payload)
+                .timeout(std::time::Duration::from_secs(30)),
         )?;
         let url = upload["upload_url"]
             .as_str()
@@ -294,30 +365,39 @@ impl Connector {
             .as_str()
             .ok_or("TikTok did not return an upload ID.")?;
 
-        let mut buffer = Vec::new();
-        let reader: &mut dyn Read = request.as_reader();
-        for index in 0..chunks {
-            let start = index * chunk;
-            let end = if index + 1 == chunks {
-                size
-            } else {
-                start + chunk
-            };
-            buffer.resize((end - start) as usize, 0);
-            reader
-                .read_exact(&mut buffer)
-                .map_err(|_| "The video transfer was interrupted.")?;
-            platform::response(
-                self.http
-                    .put(url.clone())
-                    .header("Content-Type", &mime)
-                    .header("Content-Range", format!("bytes {start}-{}/{size}", end - 1))
-                    .body(buffer.clone())
-                    .send(),
-                "TikTok video upload",
-            )?;
+        let transfer = (|| -> Result<()> {
+            let mut buffer = Vec::new();
+            let reader: &mut dyn Read = request.as_reader();
+            for index in 0..chunks {
+                let start = index * chunk;
+                let end = if index + 1 == chunks {
+                    size
+                } else {
+                    start + chunk
+                };
+                buffer.resize((end - start) as usize, 0);
+                reader
+                    .read_exact(&mut buffer)
+                    .map_err(|_| "The video transfer was interrupted.")?;
+                platform::response(
+                    self.http
+                        .put(url.clone())
+                        .header("Content-Type", &mime)
+                        .header("Content-Range", format!("bytes {start}-{}/{size}", end - 1))
+                        .body(buffer.clone())
+                        .send(),
+                    "TikTok video upload",
+                )?;
+            }
+            Ok(())
+        })();
+        match transfer {
+            Ok(()) => Ok(json!({"publish_id": publish_id})),
+            Err(error) if direct => {
+                Ok(json!({"publish_id": publish_id, "transfer_warning": error}))
+            }
+            Err(error) => Err(error),
         }
-        Ok(json!({"publish_id": publish_id}))
     }
 }
 

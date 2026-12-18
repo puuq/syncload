@@ -52,9 +52,9 @@ pub fn apply(ctx: &Context) {
         TextStyle::Heading,
         FontId::new(21.0, FontFamily::Name(SEMIBOLD.into())),
     );
-    style.spacing.item_spacing = egui::vec2(9.0, 8.0);
-    style.spacing.interact_size.y = 30.0;
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.interact_size.y = 36.0;
+    style.spacing.button_padding = egui::vec2(13.0, 7.0);
     style.spacing.window_margin = Margin::same(19);
 
     let mut visuals = egui::Visuals::dark();
@@ -112,16 +112,60 @@ pub fn card(margin: i8) -> Frame {
         .inner_margin(Margin::same(margin))
 }
 
+pub fn dialog<T>(
+    ctx: &Context,
+    id: &'static str,
+    title: &str,
+    max_width: f32,
+    contents: impl FnOnce(&mut Ui) -> T,
+) -> egui::ModalResponse<T> {
+    egui::Modal::new(egui::Id::new(id))
+        .frame(card(20).shadow(ctx.global_style().visuals.window_shadow))
+        .show(ctx, |ui| {
+            ui.set_width(max_width.min((ctx.content_rect().width() - 76.0).max(0.0)));
+            ui.label(heading(title, 23.0));
+            ui.add_space(6.0);
+            contents(ui)
+        })
+}
+
+pub fn dialog_body<T>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> T) -> T {
+    let max_height = (ui.ctx().content_rect().height() - 170.0).max(80.0);
+    let inner = egui::ScrollArea::vertical()
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, contents)
+        .inner;
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    inner
+}
+
+pub fn dialog_actions<T>(ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> T) -> T {
+    egui::Sides::new().height(40.0).show(ui, |_| {}, actions).1
+}
+
 pub fn primary(ui: &mut Ui, label: &str, enabled: bool, size: [f32; 2]) -> Response {
     let background = ui.painter().add(Shape::Noop);
     let outline = ui.painter().add(Shape::Noop);
     let button = egui::Button::new(heading(label, 13.0).color(if enabled { INK } else { MUTED }))
-        .frame(false)
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
         .min_size(Vec2::from(size));
     let response = ui.add_enabled(enabled, button);
     if !enabled {
         ui.painter()
-            .set(background, Shape::rect_filled(response.rect, 10, SURFACE));
+            .set(background, Shape::rect_filled(response.rect, 10, INPUT));
+        ui.painter().set(
+            outline,
+            Shape::rect_stroke(
+                response.rect,
+                10,
+                Stroke::new(1.0, BORDER),
+                StrokeKind::Inside,
+            ),
+        );
         return response;
     }
 

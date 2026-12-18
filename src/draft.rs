@@ -16,6 +16,8 @@ pub struct Draft {
     pub caption: String,
     pub youtube: Option<crate::youtube::Options>,
     pub tiktok: Option<crate::tiktok::Options>,
+    pub instagram: Option<crate::meta::Options>,
+    pub facebook: Option<crate::meta::Options>,
     pub publish: Option<PublishSettings>,
 }
 
@@ -44,6 +46,8 @@ impl Draft {
             && self.caption.is_empty()
             && self.youtube.is_none()
             && self.tiktok.is_none()
+            && self.instagram.is_none()
+            && self.facebook.is_none()
             && self.publish.is_none()
     }
 }

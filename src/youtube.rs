@@ -13,6 +13,7 @@ use crate::platform::{self, Result, client, credential, save_credential};
 const STORE: &str = "com.quupstudios.syncload";
 const ACCOUNT_KEY: &str = "youtube-account";
 const OAUTH_KEY: &str = "youtube-desktop-client";
+const YOUTUBE_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -25,7 +26,8 @@ pub struct Account {
 #[derive(Deserialize, Serialize)]
 struct DesktopClient {
     client_id: String,
-    client_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_secret: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +39,7 @@ struct ClientFile {
 struct Tokens {
     access_token: String,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,25 +87,67 @@ pub fn account() -> Result<Option<Account>> {
     credential(STORE, ACCOUNT_KEY)
 }
 
+pub fn distributed_client() -> bool {
+    option_env!("SYNCLOAD_YOUTUBE_CLIENT_ID").is_some_and(valid_client_id)
+}
+
 pub fn configured() -> Result<bool> {
-    credential::<DesktopClient>(STORE, OAUTH_KEY).map(|config| config.is_some())
+    desktop_client().map(|config| config.is_some())
+}
+
+fn valid_client_id(id: &str) -> bool {
+    id.ends_with(".apps.googleusercontent.com")
+        && id.len() > ".apps.googleusercontent.com".len()
+        && !id.chars().any(char::is_whitespace)
 }
 
 pub fn import_client(path: &Path) -> Result<()> {
     let file = File::open(path).map_err(|_| "Could not open the Google OAuth file.")?;
     let ClientFile { installed } = serde_json::from_reader(file)
         .map_err(|_| "Choose the JSON for a Google OAuth Desktop app client.")?;
-    if !installed.client_id.ends_with(".apps.googleusercontent.com")
-        || installed.client_secret.is_empty()
-    {
-        return Err("The Google OAuth file is missing its desktop client credentials.".into());
+    if !valid_client_id(&installed.client_id) {
+        return Err("The Google OAuth file is missing a valid desktop client ID.".into());
     }
     save_credential(STORE, OAUTH_KEY, &installed)
 }
 
+fn desktop_client() -> Result<Option<DesktopClient>> {
+    if let Some(client) = credential(STORE, OAUTH_KEY)? {
+        return Ok(Some(client));
+    }
+    let Some(client_id) = option_env!("SYNCLOAD_YOUTUBE_CLIENT_ID") else {
+        return Ok(None);
+    };
+    if !valid_client_id(client_id) {
+        return Err("This build has an invalid YouTube client ID.".into());
+    }
+    Ok(Some(DesktopClient {
+        client_id: client_id.into(),
+        client_secret: option_env!("SYNCLOAD_YOUTUBE_CLIENT_SECRET")
+            .filter(|secret| !secret.trim().is_empty())
+            .map(str::to_owned),
+    }))
+}
+
 fn oauth_client() -> Result<DesktopClient> {
-    credential(STORE, OAUTH_KEY)?
-        .ok_or_else(|| "Import a Google OAuth Desktop app client first.".into())
+    desktop_client()?
+        .ok_or_else(|| "YouTube is unavailable until this build has a Google OAuth client.".into())
+}
+
+fn exchange_tokens(http: &Client, oauth: &DesktopClient, grant: &[(&str, &str)]) -> Result<Tokens> {
+    let mut form = vec![("client_id", oauth.client_id.as_str())];
+    if let Some(secret) = oauth
+        .client_secret
+        .as_deref()
+        .filter(|secret| !secret.is_empty())
+    {
+        form.push(("client_secret", secret));
+    }
+    form.extend_from_slice(grant);
+    platform::json(
+        platform::response(http.post(TOKEN_URL).form(&form).send(), "Google")?,
+        "Google",
+    )
 }
 
 pub fn connect() -> Result<Account> {
@@ -111,28 +156,23 @@ pub fn connect() -> Result<Account> {
     url.query_pairs_mut().extend_pairs([
         ("client_id", oauth.client_id.as_str()),
         ("response_type", "code"),
-        ("scope", "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"),
+        ("scope", YOUTUBE_SCOPE),
         ("access_type", "offline"),
         ("prompt", "consent select_account"),
     ]);
     let authorization = platform::authorize(url, "/", false)?;
     let http = client()?;
-    let tokens: Tokens = platform::json(
-        platform::response(
-            http.post(TOKEN_URL)
-                .form(&[
-                    ("client_id", oauth.client_id.as_str()),
-                    ("client_secret", oauth.client_secret.as_str()),
-                    ("grant_type", "authorization_code"),
-                    ("code", authorization.code.as_str()),
-                    ("redirect_uri", authorization.redirect.as_str()),
-                    ("code_verifier", authorization.verifier.as_str()),
-                ])
-                .send(),
-            "Google",
-        )?,
-        "Google",
+    let tokens = exchange_tokens(
+        &http,
+        &oauth,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", authorization.code.as_str()),
+            ("redirect_uri", authorization.redirect.as_str()),
+            ("code_verifier", authorization.verifier.as_str()),
+        ],
     )?;
+    check_management_scope(&tokens)?;
     let (id, name) = channel(&http, &tokens.access_token)?;
     let account = Account {
         id,
@@ -183,22 +223,34 @@ fn channel(http: &Client, token: &str) -> Result<(String, String)> {
     Ok((id.into(), title.into()))
 }
 
-fn access(http: &Client, account: &Account) -> Result<String> {
+fn check_management_scope(tokens: &Tokens) -> Result<()> {
+    if tokens.scope.as_deref().is_some_and(|scopes| {
+        !scopes
+            .split_ascii_whitespace()
+            .any(|scope| scope == YOUTUBE_SCOPE)
+    }) {
+        return Err(
+            "Reconnect YouTube and allow the requested access to upload and schedule videos."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn access(http: &Client, account: &Account, scheduling: bool) -> Result<String> {
     let oauth = oauth_client()?;
-    let tokens: Tokens = platform::json(
-        platform::response(
-            http.post(TOKEN_URL)
-                .form(&[
-                    ("client_id", oauth.client_id.as_str()),
-                    ("client_secret", oauth.client_secret.as_str()),
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", account.refresh_token.as_str()),
-                ])
-                .send(),
-            "Google",
-        )?,
-        "Google",
+    let tokens = exchange_tokens(
+        http,
+        &oauth,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", account.refresh_token.as_str()),
+        ],
     )?;
+    // Existing upload-only connections need to reconnect before scheduling.
+    if scheduling {
+        check_management_scope(&tokens)?;
+    }
     if let Some(refresh_token) = tokens.refresh_token {
         let mut updated = account.clone();
         updated.refresh_token = refresh_token;
@@ -270,7 +322,7 @@ pub fn upload(
         return Err("The connected YouTube account changed. Review the upload again.".into());
     }
     let http = client()?;
-    let token = access(&http, &account)?;
+    let token = access(&http, &account, scheduled.is_some())?;
     let tags: Vec<_> = options
         .tags
         .split(',')
